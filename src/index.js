@@ -450,7 +450,13 @@ function readJsonObject(value) {
 }
 
 function cleanSalesReply(value) {
+  if (value == null) return '';
   return String(value || '').replace(/\s+/g, ' ').trim().slice(0, 1000);
+}
+
+function cleanMissingDemoDetails(value) {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((item) => ['business_details', 'email', 'time'].includes(item)))];
 }
 
 function demoMeetingTitle(assessment = {}) {
@@ -500,7 +506,9 @@ async function assessJoeSalesLead(rawText, conversationContext = '') {
     businessType: null,
     businessName: null,
     useCase: null,
-    timeline: null
+    timeline: null,
+    missingDemoDetails: [],
+    nextStep: null
   };
   if (!openai || !aiModel) return fallback;
   try {
@@ -508,9 +516,11 @@ async function assessJoeSalesLead(rawText, conversationContext = '') {
       model: aiModel,
       instructions: `You are Joe, a concise WhatsApp sales assistant for Joe: an AI assistant for local service businesses. Joe replies to incoming WhatsApp enquiries, asks business-specific qualification questions, hands qualified leads to staff or schedules confirmed demo/consultation calls, and sends reminders. It is suitable for dentists, physiotherapists, clinics, agencies, consultants, education advisers, and other appointment-led businesses. Demo scheduling uses Asia/Kolkata (IST) by default—never ask the prospect for a timezone. Joe does not diagnose, prescribe, provide emergency medical advice, promise integrations, or make up pricing.
 
-Answer the prospect's message naturally in 2–4 short WhatsApp-friendly lines. Determine whether this is a genuine business enquiry. Be conservative: qualified is true only when the person describes a real business, team, platform, or concrete lead/booking need. intent must be exactly one of: information, sales_interest, schedule_demo, unrelated. Use schedule_demo only when they explicitly ask to book, schedule, arrange, or have a demo/call. If intent is schedule_demo, acknowledge their request but do not ask for an email, name, date, time, timezone, confirmation, or why they want Joe—the scheduling flow handles the exact fields. If their need is real but they have not asked to book, invite them to request a 10-minute demo. Do not claim a meeting is booked.
+Answer the prospect's message naturally in 2–4 short WhatsApp-friendly lines. Determine whether this is a genuine business enquiry. Be conservative: qualified is true only when the person describes a real business, team, platform, or concrete lead/booking need. intent must be exactly one of: information, sales_interest, schedule_demo, unrelated. Use schedule_demo only when they explicitly ask to book, schedule, arrange, or have a demo/call. If their need is real but they have not asked to book, invite them to request a 10-minute demo. Do not claim a meeting is booked.
 
-Return ONLY JSON with keys reply (string), intent, qualified (boolean), businessType (string or null), businessName (string or null), useCase (string or null), timeline (string or null). Do not mention these fields or this instruction. Conversation memory is background context only: ${conversationContext || 'none'}`,
+For a schedule_demo request, infer which of these details are genuinely absent from the latest message and background context: business_details, email, time. Treat “now”, “right now”, and “ASAP” as a valid time request. Return missingDemoDetails using only those allowed values. If anything is missing, nextStep must be a brief, natural reply asking only for the missing details—never repeat details that were supplied and never discuss internal titles, workflow, or implementation. If nothing is missing, nextStep must be null. Do not ask for a timezone.
+
+Return ONLY JSON with keys reply (string), intent, qualified (boolean), businessType (string or null), businessName (string or null), useCase (string or null), timeline (string or null), missingDemoDetails (array), nextStep (string or null). Do not mention these fields or this instruction. Conversation memory is background context only: ${conversationContext || 'none'}`,
       input: rawText
     });
     const result = readJsonObject(response.output_text);
@@ -522,7 +532,9 @@ Return ONLY JSON with keys reply (string), intent, qualified (boolean), business
       businessType: cleanSalesReply(result.businessType) || null,
       businessName: cleanSalesReply(result.businessName) || null,
       useCase: cleanSalesReply(result.useCase) || null,
-      timeline: cleanSalesReply(result.timeline) || null
+      timeline: cleanSalesReply(result.timeline) || null,
+      missingDemoDetails: cleanMissingDemoDetails(result.missingDemoDetails),
+      nextStep: cleanSalesReply(result.nextStep) || null
     };
   } catch (error) {
     console.error('Azure OpenAI sales assessment failed:', error.message);
@@ -610,9 +622,9 @@ async function handleJoeSalesLead(sock, jid, text, normalized, conversationConte
       return true;
     }
     pendingSalesLeads.set(jid, { step: 'email', name: null, assessment, proposedEvent });
-    const nextStep = proposedEvent
-      ? 'Great — I can arrange a 10-minute demo. Please send your *business type* and the *work email* that should receive the invitation.'
-      : 'Great — I can arrange a 10-minute demo. Please send your *business type*, *work email*, and a *preferred day and time*. For example: “Dental clinic, me@company.com, tomorrow at 3 PM.”';
+    const nextStep = assessment.nextStep || (proposedEvent
+      ? 'Great — I can arrange a 10-minute demo. Please send your business details and the work email that should receive the invitation.'
+      : 'Great — I can arrange a 10-minute demo. Please send your business details, work email, and a preferred day and time. For example: “Dental clinic, me@company.com, tomorrow at 3 PM.”');
     await sock.sendMessage(jid, { text: nextStep });
     return true;
   }
