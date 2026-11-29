@@ -468,6 +468,30 @@ function asTenMinuteDemo(event, assessment) {
   };
 }
 
+function immediateDemoEvent(text, assessment) {
+  if (!/\b(?:now|right\s+now|asap)\b/i.test(text)) return null;
+
+  // A calendar event cannot start at a timestamp that has already elapsed by
+  // the time Make receives it. Round a “now” request to the next five-minute
+  // slot, with a small buffer for confirmation and calendar creation.
+  const slotSize = 5 * 60_000;
+  const buffer = 2 * 60_000;
+  const start = new Date(Math.ceil((Date.now() + buffer) / slotSize) * slotSize);
+  const end = new Date(start.getTime() + 10 * 60_000);
+  return {
+    meeting_title: demoMeetingTitle(assessment),
+    attendees: [],
+    start_time: start.toISOString(),
+    end_time: end.toISOString(),
+    duration: 10
+  };
+}
+
+async function parseDemoTime(text, assessment, conversationContext) {
+  return immediateDemoEvent(text, assessment)
+    || (await parseScheduleIntent(`${demoMeetingTitle(assessment)} ${text}`, conversationContext));
+}
+
 async function assessJoeSalesLead(rawText, conversationContext = '') {
   const fallback = {
     reply: 'Joe helps businesses reply to WhatsApp enquiries, qualify leads, schedule confirmed conversations, and send reminders. What kind of business do you run, and where do enquiries currently get missed?',
@@ -517,7 +541,7 @@ async function handleJoeSalesLead(sock, jid, text, normalized, conversationConte
     const currentAssessment = await assessJoeSalesLead(text, conversationContext);
     const assessment = { ...(state.assessment || {}), ...Object.fromEntries(Object.entries(currentAssessment).filter(([, value]) => value)) };
     const title = demoMeetingTitle(assessment);
-    const mentionedEvent = await parseScheduleIntent(`${title} ${text}`, conversationContext);
+    const mentionedEvent = await parseDemoTime(text, assessment, conversationContext);
     const [email] = attendeeEmails(text);
     if (!email) {
       if (mentionedEvent) {
@@ -541,14 +565,18 @@ async function handleJoeSalesLead(sock, jid, text, normalized, conversationConte
       });
       return true;
     }
-    pendingSalesLeads.set(jid, { ...state, step: 'time' });
+    pendingSalesLeads.set(jid, { ...state, assessment, step: 'time', promptedForTime: true });
     await sock.sendMessage(jid, { text: 'Thanks. What day and time work for a 10-minute demo? For example: *tomorrow at 3 PM*.' });
     return true;
   }
   if (state?.step === 'time') {
-    const event = await parseScheduleIntent(`${demoMeetingTitle(state.assessment)} ${text}`, conversationContext);
+    const event = await parseDemoTime(text, state.assessment, conversationContext);
     if (!event) {
-      await sock.sendMessage(jid, { text: 'Please share a date and time, for example: *tomorrow at 3 PM*.' });
+      const reply = state.promptedForTime
+        ? 'I have your business and email. Please send only the preferred time—for example, *tomorrow at 3 PM* or *now*.'
+        : 'Please share a date and time, for example: *tomorrow at 3 PM*.';
+      pendingSalesLeads.set(jid, { ...state, promptedForTime: true });
+      await sock.sendMessage(jid, { text: reply });
       return true;
     }
     pendingSalesLeads.delete(jid);
@@ -570,7 +598,7 @@ async function handleJoeSalesLead(sock, jid, text, normalized, conversationConte
     await database.setLifecycleStage(jid, 'qualified');
   }
   if (assessment.intent === 'schedule_demo') {
-    const parsedEvent = await parseScheduleIntent(`${demoMeetingTitle(assessment)} ${text}`, conversationContext);
+    const parsedEvent = await parseDemoTime(text, assessment, conversationContext);
     const proposedEvent = parsedEvent ? asTenMinuteDemo(parsedEvent, assessment) : null;
     const [email] = attendeeEmails(text);
     if (email && proposedEvent) {
