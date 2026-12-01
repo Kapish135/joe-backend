@@ -71,6 +71,60 @@ export class JoeDatabase {
     return (await this.activeWorkspace(jid)) || this.defaultWorkspace();
   }
 
+  async workspaceSettings(workspaceOrJid) {
+    if (!this.pool) return this.defaultWorkspaceSettings();
+    const workspace = typeof workspaceOrJid === 'object' && workspaceOrJid?.id
+      ? workspaceOrJid
+      : await this.workspaceForJid(workspaceOrJid);
+    if (!workspace) return this.defaultWorkspaceSettings();
+    const result = await this.pool.query(
+      `SELECT business_description AS "businessDescription", services, faqs,
+              business_hours AS "businessHours", owner_whatsapp_jid AS "ownerWhatsappJid",
+              handoff_enabled AS "handoffEnabled", default_booking_minutes AS "defaultBookingMinutes"
+       FROM joe.workspace_settings WHERE workspace_id = $1`,
+      [workspace.id]
+    );
+    return { ...this.defaultWorkspaceSettings(), ...(result.rows[0] || {}), workspaceId: workspace.id };
+  }
+
+  defaultWorkspaceSettings() {
+    return {
+      businessDescription: '',
+      services: [],
+      faqs: [],
+      businessHours: { start: '10:00', end: '18:00', days: [1, 2, 3, 4, 5, 6] },
+      ownerWhatsappJid: process.env.JOE_OWNER_WHATSAPP_JID || process.env.ADMIN_WHATSAPP_JID || null,
+      handoffEnabled: process.env.JOE_HANDOFF_ENABLED !== 'false',
+      defaultBookingMinutes: 30
+    };
+  }
+
+  async updateWorkspaceSettings(input) {
+    if (!this.pool) return null;
+    const workspace = await this.defaultWorkspace();
+    const defaults = this.defaultWorkspaceSettings();
+    const settings = { ...defaults, ...input };
+    const result = await this.pool.query(
+      `INSERT INTO joe.workspace_settings
+        (workspace_id, business_description, services, faqs, business_hours, owner_whatsapp_jid, handoff_enabled, default_booking_minutes)
+       VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $7, $8)
+       ON CONFLICT (workspace_id) DO UPDATE SET
+         business_description = EXCLUDED.business_description,
+         services = EXCLUDED.services,
+         faqs = EXCLUDED.faqs,
+         business_hours = EXCLUDED.business_hours,
+         owner_whatsapp_jid = EXCLUDED.owner_whatsapp_jid,
+         handoff_enabled = EXCLUDED.handoff_enabled,
+         default_booking_minutes = EXCLUDED.default_booking_minutes,
+         updated_at = now()
+       RETURNING workspace_id AS "workspaceId", business_description AS "businessDescription", services, faqs,
+                 business_hours AS "businessHours", owner_whatsapp_jid AS "ownerWhatsappJid",
+                 handoff_enabled AS "handoffEnabled", default_booking_minutes AS "defaultBookingMinutes"`,
+      [workspace.id, settings.businessDescription || null, JSON.stringify(settings.services || []), JSON.stringify(settings.faqs || []), JSON.stringify(settings.businessHours || defaults.businessHours), settings.ownerWhatsappJid || null, settings.handoffEnabled !== false, settings.defaultBookingMinutes || 30]
+    );
+    return result.rows[0];
+  }
+
   async loadProfiles() {
     if (!this.pool) return [];
     const result = await this.pool.query(
@@ -190,6 +244,64 @@ export class JoeDatabase {
        VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
       [randomUUID(), workspace.id, contactId, event.meeting_title, JSON.stringify(event.attendees), event.start_time, event.end_time]
     );
+  }
+
+  async findCalendarConflicts(workspace, event) {
+    if (!this.pool || !workspace?.id) return [];
+    const result = await this.pool.query(
+      `SELECT id, title, starts_at AS "startTime", ends_at AS "endTime"
+       FROM joe.calendar_events
+       WHERE workspace_id = $1 AND status = 'created'
+         AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
+       ORDER BY starts_at ASC`,
+      [workspace.id, event.start_time, event.end_time]
+    );
+    return result.rows;
+  }
+
+  async recordLeadHandoff(jid, { reason, summary }) {
+    if (!this.pool) return { created: true };
+    const workspace = await this.workspaceForJid(jid);
+    const contactId = await this.upsertContact({ jid, stage: 'qualified' });
+    const existing = await this.pool.query(
+      `SELECT id FROM joe.lead_handoffs
+       WHERE workspace_id = $1 AND contact_id = $2 AND status = 'open' LIMIT 1`,
+      [workspace.id, contactId]
+    );
+    if (existing.rows[0]) return { created: false, id: existing.rows[0].id };
+    const id = randomUUID();
+    await this.pool.query(
+      `INSERT INTO joe.lead_handoffs (id, workspace_id, contact_id, reason, summary, notified_at)
+       VALUES ($1, $2, $3, $4, $5, now())`,
+      [id, workspace.id, contactId, reason, summary]
+    );
+    return { created: true, id };
+  }
+
+  async dashboard(workspace) {
+    if (!this.pool || !workspace?.id) return { metrics: {}, leads: [], handoffs: [], bookings: [] };
+    const [metrics, leads, handoffs, bookings] = await Promise.all([
+      this.pool.query(
+        `SELECT
+           count(*) FILTER (WHERE lifecycle_stage IN ('new', 'qualifying'))::int AS "activeLeads",
+           count(*) FILTER (WHERE lifecycle_stage = 'qualified')::int AS "qualifiedLeads",
+           count(*) FILTER (WHERE lifecycle_stage = 'meeting_booked')::int AS "bookedMeetings"
+         FROM joe.contacts WHERE workspace_id = $1`, [workspace.id]),
+      this.pool.query(
+        `SELECT c.display_name AS name, c.email, c.lifecycle_stage AS stage, c.last_message_at AS "lastMessageAt",
+                p.company_name AS "companyName", p.role_title AS "businessType", p.use_case AS "useCase"
+         FROM joe.contacts c LEFT JOIN joe.lead_profiles p ON p.contact_id = c.id
+         WHERE c.workspace_id = $1 ORDER BY c.last_message_at DESC NULLS LAST LIMIT 30`, [workspace.id]),
+      this.pool.query(
+        `SELECT h.id, h.reason, h.summary, h.status, h.created_at AS "createdAt", c.display_name AS name, c.email
+         FROM joe.lead_handoffs h JOIN joe.contacts c ON c.id = h.contact_id
+         WHERE h.workspace_id = $1 ORDER BY h.created_at DESC LIMIT 30`, [workspace.id]),
+      this.pool.query(
+        `SELECT title, attendee_emails AS attendees, starts_at AS "startTime", ends_at AS "endTime"
+         FROM joe.calendar_events WHERE workspace_id = $1 AND status = 'created'
+         ORDER BY starts_at DESC LIMIT 20`, [workspace.id])
+    ]);
+    return { metrics: metrics.rows[0], leads: leads.rows, handoffs: handoffs.rows, bookings: bookings.rows };
   }
 
   async saveLeadProfile(jid, profile) {

@@ -21,6 +21,9 @@ Users do not need Google OAuth or their own WhatsApp QR. The single Joe WhatsApp
 - Per-chat profile and short rolling context while the service is running.
 - Explicit confirmation before any event creation.
 - Make.com webhook integration for Google Calendar event creation.
+- Availability checking before the preview and immediately before event creation, with alternative slots when a conflict is found.
+- Per-business configuration for description, services, FAQs, hours, owner handoff, and default duration.
+- Owner handoff alerts plus a protected lead, handoff, and booking dashboard.
 - A public Joe sales flow: Azure OpenAI answers product questions, qualifies genuine business enquiries, and offers a demo only when a prospect explicitly asks to book one.
 
 ## Run locally
@@ -48,6 +51,7 @@ Copy `.env.example` to `.env` and set the following values:
 | Variable | Purpose |
 | --- | --- |
 | `MAKE_WEBHOOK_URL` | Make.com custom webhook that creates the calendar event. |
+| `MAKE_AVAILABILITY_WEBHOOK_URL` | Optional Make.com scenario that checks the Google Calendar and returns availability before a booking preview. |
 | `AZURE_OPENAI_API_KEY` | Azure OpenAI API key. |
 | `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource endpoint. |
 | `AZURE_OPENAI_DEPLOYMENT_NAME` | Azure deployment name. |
@@ -58,6 +62,8 @@ Copy `.env.example` to `.env` and set the following values:
 | `REQUIRE_WORKSPACE_CODE` | When `true`, a new lead must use a business entry code such as `JOIN acme`. |
 | `JOE_SALES_MODE` | Allows the shared Joe number to answer public product enquiries that do not arrive through a business workspace link. |
 | `JOE_SALES_CALENDAR_EMAIL` | Internal email included on Joe product-demo invitations; falls back to `MAIN_USER_EMAIL`. |
+| `JOE_OWNER_WHATSAPP_JID` | Business owner JID for qualified-lead handoffs; falls back to `ADMIN_WHATSAPP_JID`. |
+| `JOE_HANDOFF_ENABLED` | Set to `false` to disable owner handoff messages. |
 
 ## Public Joe demo flow
 
@@ -78,6 +84,25 @@ On confirmation, Joe posts this shape to the configured Make webhook:
 ```
 
 In Make, map `meeting_title`, `start_time`, and `end_time` to **Google Calendar → Create an Event**. Map `attendees[]` to the module’s **Attendees** collection.
+
+## Business setup and owner dashboard
+
+Run every SQL migration in `db/migrations/` once. The protected dashboard is available at `/dashboard?token=YOUR_DASHBOARD_TOKEN`; its JSON equivalent is `/api/dashboard`.
+
+Use `POST /api/workspace-settings` with the dashboard token to configure the default workspace. Example body:
+
+```json
+{
+  "businessDescription": "RA Physiotherapy offers appointment-led physiotherapy services in Gurgaon.",
+  "services": ["Consultation", "Sports physiotherapy"],
+  "faqs": ["Open Monday to Saturday", "Appointments are required"],
+  "ownerWhatsappJid": "9198XXXXXXXX@s.whatsapp.net",
+  "handoffEnabled": true,
+  "defaultBookingMinutes": 30
+}
+```
+
+Joe uses this information only to answer customers accurately for that workspace. When a lead is qualified, Joe records it and sends the configured owner one handoff notification; the dashboard shows its status alongside leads and bookings.
 
 ## Prototype boundaries
 

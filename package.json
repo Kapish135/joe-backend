@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js",
-    "workspace:create": "node scripts/provision-workspace.mjs"
+    "workspace:create": "node scripts/provision-workspace.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "7.0.0-rc13",
